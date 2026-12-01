@@ -3,8 +3,9 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use reqwest::{Client, multipart};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -17,7 +18,7 @@ async fn main() -> Result<()> {
     println!("👀 Watching directory: {:?}", download_dir);
     println!("🎯 Target Cloudflare endpoint: {}", server_url);
 
-    let (tx, mut rx) = mpsc::channel(100);
+    let (tx, mut rx) = mpsc::channel(200);
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
@@ -27,13 +28,20 @@ async fn main() -> Result<()> {
 
     watcher.watch(&download_dir, RecursiveMode::NonRecursive)?;
 
-    let http_client = Client::builder().user_agent("sf-watcher/0.1.0 (macOS)").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(90)).build()?;
+    let http_client = Client::builder().user_agent("sf-watcher/0.2.0 (macOS)").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)).build()?;
 
+    // Cap concurrent uploads so bursts of 5+ files don't overwhelm the server DB
+    let upload_semaphore = Arc::new(Semaphore::new(2));
     let mut recent_uploads: HashMap<PathBuf, Instant> = HashMap::new();
 
     while let Some(event) = rx.recv().await {
         if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) {
             continue;
+        }
+
+        // Periodically prune stale entries from recent_uploads
+        if recent_uploads.len() > 256 {
+            recent_uploads.retain(|_, seen| seen.elapsed() < Duration::from_secs(60));
         }
 
         for path in event.paths {
@@ -50,31 +58,35 @@ async fn main() -> Result<()> {
 
             println!("📄 Detected new file: {:?}", path.file_name().unwrap_or_default());
 
-            // Clone variables so we can process multiple files simultaneously
             let http_client = http_client.clone();
             let server_url = server_url.clone();
             let secret_token = secret_token.clone();
             let path_clone = path.clone();
+            let sem_clone = Arc::clone(&upload_semaphore);
 
             tokio::spawn(async move {
-                // Wait for the file size to stabilize (ensures the browser is 100% finished writing)
+                let _permit = match sem_clone.acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                };
+
+                // Wait for the file size to stabilize (ensures browser/export is finished writing)
                 let mut last_size = 0;
                 let mut stable_count = 0;
                 for _ in 0..60 {
-                    // Timeout after 60 seconds
                     if let Ok(meta) = tokio::fs::metadata(&path_clone).await {
                         let current_size = meta.len();
                         if current_size > 0 && current_size == last_size {
                             stable_count += 1;
                             if stable_count >= 2 {
-                                break; // File size hasn't changed for 2 checks; it's fully downloaded
+                                break;
                             }
                         } else {
                             last_size = current_size;
                             stable_count = 0;
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
 
                 if !path_clone.is_file() {
@@ -85,15 +97,14 @@ async fn main() -> Result<()> {
                     Ok(_) => {
                         println!("✅ Successfully uploaded {:?}", path_clone.file_name().unwrap_or_default());
 
-                        // Attempt to delete and explicitly print any errors if it fails
                         if let Err(e) = tokio::fs::remove_file(&path_clone).await {
-                            eprintln!("❌ Could not delete local file: {}", e);
+                            eprintln!("❌ Could not delete local file {:?}: {}", path_clone, e);
                         } else {
                             println!("🗑️ Deleted local file successfully.");
                         }
                     }
                     Err(e) => {
-                        eprintln!("❌ Failed to upload file: {:?}", e);
+                        eprintln!("❌ Failed to upload {:?}: {:?}", path_clone, e);
                     }
                 }
             });
@@ -103,14 +114,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Filter for Salesforce Excel exports and contract PDFs matching server tunnels.rs
+/// Filter for MiiTel CSVs, Salesforce Excel exports, and contract PDFs matching server tunnels.rs
 fn is_target_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
 
     path.file_name().and_then(|n| n.to_str()).map_or(false, |name| {
-        if name.starts_with("~$") || name.starts_with('.') {
+        if name.starts_with("~$") || name.starts_with('.') || name.ends_with(".crdownload") || name.ends_with(".part") || name.ends_with(".tmp") {
             return false;
         }
 
@@ -124,7 +135,16 @@ fn is_target_file(path: &Path) -> bool {
 
         let is_pdf = name.ends_with(".pdf") && (name.starts_with("重要事項説明書") || name.starts_with("全保連保証委託契約書") || name.starts_with("GTN保証委託契約書") || name.starts_with("賃貸借契約書"));
 
-        is_salesforce_xlsx || is_pdf
+        let is_csv = name.ends_with(".csv")
+            && (name.starts_with("call_flow_")
+                || name.starts_with("CX Resident_Owner_ ビジネスルールブック - ビジネスルール")
+                || name.starts_with("record_data_output")
+                || name == "exit_management_moveout_requests.csv"
+                || name == "予実計測 - Data Summary - 管理戸数.csv"
+                || name == "予実計測 - Data Summary - 祝日.csv"
+                || name == "予実計測 - Data Summary - 連休.csv");
+
+        is_salesforce_xlsx || is_pdf || is_csv
     })
 }
 
@@ -136,6 +156,8 @@ async fn upload_file(client: &Client, server_url: &str, secret_token: &str, path
         "application/pdf"
     } else if file_name.ends_with(".xlsx") {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    } else if file_name.ends_with(".csv") {
+        "text/csv; charset=utf-8"
     } else {
         "application/octet-stream"
     };
