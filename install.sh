@@ -1,26 +1,26 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 echo "🚀 Installing Salesforce ETL Watcher (macOS)..."
 
-# Define paths dynamically based on the colleague's Home folder
 APP_DIR="$HOME/Library/Application Support/ETLWatcher"
 BIN_PATH="$APP_DIR/sf_watcher"
+TMP_BIN_PATH="$APP_DIR/sf_watcher.tmp"
 ENV_PATH="$APP_DIR/.env"
 PLIST_PATH="$HOME/Library/LaunchAgents/com.ram-service-excellence.etlwatcher.plist"
 LOG_DIR="$HOME/Library/Logs/ETLWatcher"
+LABEL="com.ram-service-excellence.etlwatcher"
 
 DEFAULT_SERVER_URL="https://etl.ram-service-excellence.com/api/upload"
+BINARY_URL="https://github.com/jtashiro-ga-tech/etl-sf-watcher/raw/refs/heads/main/sf_watcher"
 
-# Create necessary directories
 mkdir -p "$APP_DIR"
 mkdir -p "$HOME/Library/LaunchAgents"
 mkdir -p "$LOG_DIR"
 
-# Handle the SECRET_TOKEN for the .env file
-INCOMING_TOKEN="${SECRET_TOKEN:-$1}"
+# Handle SECRET_TOKEN for the .env file
+INCOMING_TOKEN="${SECRET_TOKEN:-${1:-}}"
 if [ -z "$INCOMING_TOKEN" ] && [ -f "$ENV_PATH" ]; then
-    # Extract existing token if updating
     INCOMING_TOKEN=$(grep -E '^SECRET_TOKEN=' "$ENV_PATH" | head -n 1 | cut -d '=' -f2- | tr -d '"' | tr -d "'")
 fi
 
@@ -30,22 +30,28 @@ if [ -z "$INCOMING_TOKEN" ]; then
     exit 1
 fi
 
-# Write .env file
+# Write .env file safely
 echo "🔐 Configuring environment variables..."
-cat << EOF > "$ENV_PATH"
-SERVER_URL="$DEFAULT_SERVER_URL"
-SECRET_TOKEN="$INCOMING_TOKEN"
-EOF
+printf 'SERVER_URL="%s"\nSECRET_TOKEN="%s"\n' "$DEFAULT_SERVER_URL" "$INCOMING_TOKEN" > "$ENV_PATH"
 chmod 600 "$ENV_PATH"
 
-# Download the compiled binary directly from GitHub
+# Download binary to a temp file first (fail on HTTP errors)
 echo "⬇️  Downloading background service..."
-curl -sSL -o "$BIN_PATH" "https://github.com/jtashiro-ga-tech/etl-sf-watcher/raw/refs/heads/main/sf_watcher"
+curl -fsSL -o "$TMP_BIN_PATH" "$BINARY_URL"
+if [ ! -s "$TMP_BIN_PATH" ]; then
+    rm -f "$TMP_BIN_PATH"
+    echo "❌ Error: Downloaded binary is empty."
+    exit 1
+fi
 
-# Make the binary executable
+# Unload existing agent before swapping the binary on disk
+launchctl unload "$PLIST_PATH" 2>/dev/null || true
+
+mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 chmod +x "$BIN_PATH"
+xattr -d com.apple.quarantine "$BIN_PATH" 2>/dev/null || true
 
-# Generate the LaunchAgent .plist file natively
+# Generate the LaunchAgent .plist file
 echo "⚙️  Configuring launchd daemon..."
 cat << EOF > "$PLIST_PATH"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -53,7 +59,7 @@ cat << EOF > "$PLIST_PATH"
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.ram-service-excellence.etlwatcher</string>
+    <string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
         <string>$BIN_PATH</string>
@@ -72,8 +78,13 @@ cat << EOF > "$PLIST_PATH"
 </plist>
 EOF
 
-# Restart the service (unloads it first just in case they are updating)
-launchctl unload "$PLIST_PATH" 2>/dev/null || true
 launchctl load "$PLIST_PATH"
+sleep 1
 
-echo "✅ Installation complete! The watcher is now running silently in the background."
+if launchctl list | grep -q "$LABEL"; then
+    echo "✅ Installation complete! The watcher is running in the background."
+    echo "📄 Logs: $LOG_DIR/sf_watcher.log"
+else
+    echo "⚠️  Service was loaded, but may have exited. Check: $LOG_DIR/sf_watcher_error.log"
+    exit 1
+fi
