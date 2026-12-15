@@ -223,7 +223,7 @@ fn is_target_file(path: &Path) -> bool {
             return false;
         }
 
-        let is_salesforce_xlsx = name.ends_with(".xlsx")
+        let is_xlsx = name.ends_with(".xlsx")
             && (name.starts_with("Case Basic Details Database")
                 || name.starts_with("Case Emails Database")
                 || name.starts_with("Case History Database")
@@ -244,7 +244,7 @@ fn is_target_file(path: &Path) -> bool {
                 || name.starts_with("予実計測 - Data Summary - 祝日")
                 || name.starts_with("予実計測 - Data Summary - 連休"));
 
-        is_salesforce_xlsx || is_pdf || is_csv
+        is_xlsx || is_pdf || is_csv
     })
 }
 
