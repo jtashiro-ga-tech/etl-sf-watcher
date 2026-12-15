@@ -270,7 +270,7 @@ async fn upload_file(client: &Client, server_url: &str, secret_token: &str, path
 
     println!("🚀 Uploading {}...", path.display());
 
-    let device_user = std::env::var("USER").unwrap_or_else(|_| "Unknown User".to_string());
+    let device_user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "Unknown User".to_string());
 
     let response = client
         .post(server_url)
