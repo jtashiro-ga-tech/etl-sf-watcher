@@ -1,11 +1,26 @@
 use anyhow::{Context, Result};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use reqwest::{Client, multipart};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Semaphore, mpsc};
+
+struct InFlightGuard {
+    set: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.set.lock() {
+            active.remove(&self.path);
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,8 +29,18 @@ async fn main() -> Result<()> {
     let server_url = std::env::var("SERVER_URL").context("SERVER_URL must be set in .env (e.g., https://etl.ram-service-excellence.com/api/upload)")?;
     let secret_token = std::env::var("SECRET_TOKEN").context("SECRET_TOKEN must be set in .env to match server UPLOAD_SECRET_TOKEN")?;
 
-    let download_dir = dirs::download_dir().context("Could not find Downloads directory")?;
-    println!("👀 Watching directory: {:?}", download_dir);
+    const TEST_MODE: bool = false;
+
+    let watch_dir = if TEST_MODE {
+        dirs::home_dir().context("Could not find home directory.")?.join("ETL Sync")
+    } else {
+        dirs::download_dir().context("Could not find Downloads directory.")?
+    };
+
+    tokio::fs::create_dir_all(&watch_dir).await.context("Could not create watch directory.")?;
+
+    println!("👀 Watching directory: {:?}", watch_dir);
+    println!("🧪 Test mode: {}", TEST_MODE);
     println!("🎯 Target Cloudflare endpoint: {}", server_url);
 
     let (tx, mut rx) = mpsc::channel(200);
@@ -26,12 +51,13 @@ async fn main() -> Result<()> {
         }
     })?;
 
-    watcher.watch(&download_dir, RecursiveMode::NonRecursive)?;
+    watcher.watch(&watch_dir, RecursiveMode::NonRecursive)?;
 
     let http_client = Client::builder().user_agent("sf-watcher/0.2.0 (macOS)").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)).build()?;
 
     // Cap concurrent uploads so bursts of 5+ files don't overwhelm the server DB
     let upload_semaphore = Arc::new(Semaphore::new(2));
+    let in_flight: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut recent_uploads: HashMap<PathBuf, Instant> = HashMap::new();
 
     while let Some(event) = rx.recv().await {
@@ -54,7 +80,20 @@ async fn main() -> Result<()> {
                     continue;
                 }
             }
+
+            {
+                let mut active = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if !active.insert(path.clone()) {
+                    continue;
+                }
+            }
+
             recent_uploads.insert(path.clone(), Instant::now());
+
+            let guard = InFlightGuard {
+                set: Arc::clone(&in_flight),
+                path: path.clone(),
+            };
 
             println!("📄 Detected new file: {:?}", path.file_name().unwrap_or_default());
 
@@ -65,28 +104,47 @@ async fn main() -> Result<()> {
             let sem_clone = Arc::clone(&upload_semaphore);
 
             tokio::spawn(async move {
+                let _guard = guard;
+
                 let _permit = match sem_clone.acquire().await {
                     Ok(permit) => permit,
                     Err(_) => return,
                 };
 
-                // Wait for the file size to stabilize (ensures browser/export is finished writing)
+                let is_xlsx = path_clone.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+
+                // Wait for the file size to stabilize (and for .xlsx, verify ZIP EOCD is present)
                 let mut last_size = 0;
                 let mut stable_count = 0;
-                for _ in 0..60 {
+                let mut file_stable = false;
+
+                for _ in 0..120 {
                     if let Ok(meta) = tokio::fs::metadata(&path_clone).await {
                         let current_size = meta.len();
+
                         if current_size > 0 && current_size == last_size {
                             stable_count += 1;
-                            if stable_count >= 2 {
-                                break;
+
+                            if stable_count >= 5 {
+                                if !is_xlsx || has_zip_eocd(&path_clone).await {
+                                    file_stable = true;
+                                    break;
+                                } else {
+                                    stable_count = 0;
+                                }
                             }
                         } else {
                             last_size = current_size;
                             stable_count = 0;
                         }
                     }
+
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+
+                if !file_stable {
+                    eprintln!("❌ File did not stabilize within 120 seconds: {:?}", path_clone);
+                    return;
                 }
 
                 if !path_clone.is_file() {
@@ -114,6 +172,46 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Verify an .xlsx (ZIP) file has its End of Central Directory record written at EOF
+async fn has_zip_eocd(path: &Path) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let Ok(meta) = file.metadata().await else {
+        return false;
+    };
+    let len = meta.len();
+    if len < 22 {
+        return false;
+    }
+
+    let window = len.min(22 + 65_535);
+    let start = len - window;
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
+        return false;
+    }
+
+    let mut tail = Vec::with_capacity(window as usize);
+    if file.read_to_end(&mut tail).await.is_err() {
+        return false;
+    }
+
+    if tail.len() < 22 {
+        return false;
+    }
+
+    for pos in (0..=tail.len() - 22).rev() {
+        if tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Filter for MiiTel CSVs, Salesforce Excel exports, and contract PDFs matching server tunnels.rs
 fn is_target_file(path: &Path) -> bool {
     if !path.is_file() {
@@ -128,10 +226,11 @@ fn is_target_file(path: &Path) -> bool {
         let is_salesforce_xlsx = name.ends_with(".xlsx")
             && (name.starts_with("Case Basic Details Database")
                 || name.starts_with("Case Emails Database")
+                || name.starts_with("Case History Database")
                 || name.starts_with("Case Comments Database")
-                || name.starts_with("Case Operator Details Database")
                 || name.starts_with("Case Customer Details Database")
-                || name.starts_with("Case History Database"));
+                || name.starts_with("Case Managing Contracts Database")
+                || name.starts_with("Case Operator Details Database"));
 
         let is_pdf = name.ends_with(".pdf") && (name.starts_with("重要事項説明書") || name.starts_with("全保連保証委託契約書") || name.starts_with("GTN保証委託契約書") || name.starts_with("賃貸借契約書"));
 
@@ -139,10 +238,11 @@ fn is_target_file(path: &Path) -> bool {
             && (name.starts_with("call_flow_")
                 || name.starts_with("CX Resident_Owner_ ビジネスルールブック - ビジネスルール")
                 || name.starts_with("record_data_output")
-                || name == "exit_management_moveout_requests.csv"
-                || name == "予実計測 - Data Summary - 管理戸数.csv"
-                || name == "予実計測 - Data Summary - 祝日.csv"
-                || name == "予実計測 - Data Summary - 連休.csv");
+                || name.starts_with("call_flow_")
+                || name.starts_with("exit_management_moveout_requests")
+                || name.starts_with("予実計測 - Data Summary - 管理戸数")
+                || name.starts_with("予実計測 - Data Summary - 祝日")
+                || name.starts_with("予実計測 - Data Summary - 連休"));
 
         is_salesforce_xlsx || is_pdf || is_csv
     })
@@ -180,11 +280,13 @@ async fn upload_file(client: &Client, server_url: &str, secret_token: &str, path
         .send()
         .await?;
 
-    if response.status().is_success() {
+    let status = response.status();
+    let response_text = response.text().await.unwrap_or_default();
+
+    if status.is_success() {
+        println!("📥 Server response: {}", response_text);
         Ok(())
     } else {
-        let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
-        Err(anyhow::anyhow!("Server returned {}: {}", status, error_text))
+        Err(anyhow::anyhow!("Server returned {}: {}", status, response_text))
     }
 }
