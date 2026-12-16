@@ -230,19 +230,21 @@ fn is_target_file(path: &Path) -> bool {
                 || name.starts_with("Case Comments Database")
                 || name.starts_with("Case Customer Details Database")
                 || name.starts_with("Case Managing Contracts Database")
-                || name.starts_with("Case Operator Details Database"));
+                || name.starts_with("Case Operator Details Database")
+                || name.starts_with("Case Property Settlements Database")
+                || name.starts_with("Case Rental Contracts Database"));
 
         let is_pdf = name.ends_with(".pdf") && (name.starts_with("重要事項説明書") || name.starts_with("全保連保証委託契約書") || name.starts_with("GTN保証委託契約書") || name.starts_with("賃貸借契約書"));
 
         let is_csv = name.ends_with(".csv")
             && (name.starts_with("call_flow_")
                 || name.starts_with("CX Resident_Owner_ ビジネスルールブック - ビジネスルール")
-                || name.starts_with("record_data_output")
-                || name.starts_with("call_flow_")
-                || name.starts_with("exit_management_moveout_requests")
+                || name.starts_with("CX_KPIリードタイム遵守用 - 賃料増額フォーム_割振り用")
+                || name.starts_with("賃料のご相談に関する免責事項について - 抽出用")
                 || name.starts_with("予実計測 - Data Summary - 管理戸数")
                 || name.starts_with("予実計測 - Data Summary - 祝日")
-                || name.starts_with("予実計測 - Data Summary - 連休"));
+                || name.starts_with("予実計測 - Data Summary - 連休")
+                || name.starts_with("定期出力NPI_Reportingチーム_日別件数 - 01_定期出力"));
 
         is_xlsx || is_pdf || is_csv
     })
